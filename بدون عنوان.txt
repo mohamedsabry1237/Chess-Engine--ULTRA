@@ -1,0 +1,2137 @@
+-- ==========================================
+-- CHESS-Engine v2  •  سهم أحسن حركة للرقعة اللي على الشاشة (GUI)
+-- Lichess cloud  ->  Stockfish أونلاين  ->  محرك داخلي (احتياطي)
+-- التعديلات: السهم بيتحط جوه واجهة اللعبة نفسها (مفيش إزاحة)،
+--            الطلبات الأونلاين بقت بـ timeout ومن غير ما توقف اللعبة،
+--            وفحص الرقعة بقى خفيف.
+-- ==========================================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- شيل أي نسخة قديمة شغّالة
+if _G.ChessEngine_Shutdown then
+	pcall(_G.ChessEngine_Shutdown)
+end
+
+local alive = true
+local connections = {}
+local function track(c)
+	table.insert(connections, c)
+	return c
+end
+
+local S = {
+	on = false,
+	strength = 10,   -- 1..15
+	useOnline = true,
+	side = "auto"    -- "auto" (اللي تحت) | "top"
+}
+
+local theme = {
+	bg = Color3.fromRGB(16, 19, 26),
+	surface = Color3.fromRGB(24, 29, 39),
+	surfaceLight = Color3.fromRGB(33, 40, 54),
+	border = Color3.fromRGB(52, 62, 82),
+	text = Color3.fromRGB(238, 242, 248),
+	sub = Color3.fromRGB(154, 165, 185),
+	accent = Color3.fromRGB(110, 135, 255),
+	success = Color3.fromRGB(64, 196, 130),
+	danger = Color3.fromRGB(235, 82, 92),
+	arrow = Color3.fromRGB(255, 160, 50)
+}
+
+local function getGuiParent()
+	local ok, h = pcall(function()
+		return gethui and gethui()
+	end)
+	if ok and h then
+		return h
+	end
+	return playerGui
+end
+
+local menuGui, arrowGui, arrowRoot = nil, nil, nil
+local function shutdown()
+	alive = false
+	S.on = false
+	for _, c in ipairs(connections) do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	if arrowRoot then
+		pcall(function()
+			arrowRoot:Destroy()
+		end)
+	end
+	if arrowGui then
+		pcall(function()
+			arrowGui:Destroy()
+		end)
+	end
+	if menuGui then
+		pcall(function()
+			menuGui:Destroy()
+		end)
+	end
+	_G.ChessEngine_Shutdown = nil
+end
+_G.ChessEngine_Shutdown = shutdown
+
+-- ==========================================
+-- 1) محرك الشطرنج الداخلي (احتياطي)
+-- ==========================================
+local OFF, MATE = 99, 30000
+local PV = {100, 320, 330, 500, 900, 0}
+local KN = {21, 19, 12, 8, -8, -12, -19, -21}
+local BI = {11, 9, -9, -11}
+local RO = {10, 1, -10, -1}
+local KI = {10, 1, -10, -1, 11, 9, -9, -11}
+local CASTLE_MASK = {[21] = 2, [28] = 1, [25] = 3, [91] = 8, [98] = 4, [95] = 12}
+local FILES = "abcdefgh"
+
+local PST = {
+	[1] = {
+		0, 0, 0, 0, 0, 0, 0, 0,
+		50, 50, 50, 50, 50, 50, 50, 50,
+		10, 10, 20, 30, 30, 20, 10, 10,
+		5, 5, 10, 25, 25, 10, 5, 5,
+		0, 0, 0, 20, 20, 0, 0, 0,
+		5, -5, -10, 0, 0, -10, -5, 5,
+		5, 10, 10, -20, -20, 10, 10, 5,
+		0, 0, 0, 0, 0, 0, 0, 0
+	},
+	[2] = {
+		-50, -40, -30, -30, -30, -30, -40, -50,
+		-40, -20, 0, 0, 0, 0, -20, -40,
+		-30, 0, 10, 15, 15, 10, 0, -30,
+		-30, 5, 15, 20, 20, 15, 5, -30,
+		-30, 0, 15, 20, 20, 15, 0, -30,
+		-30, 5, 10, 15, 15, 10, 5, -30,
+		-40, -20, 0, 5, 5, 0, -20, -40,
+		-50, -40, -30, -30, -30, -30, -40, -50
+	},
+	[3] = {
+		-20, -10, -10, -10, -10, -10, -10, -20,
+		-10, 0, 0, 0, 0, 0, 0, -10,
+		-10, 0, 5, 10, 10, 5, 0, -10,
+		-10, 5, 5, 10, 10, 5, 5, -10,
+		-10, 0, 10, 10, 10, 10, 0, -10,
+		-10, 10, 10, 10, 10, 10, 10, -10,
+		-10, 5, 0, 0, 0, 0, 5, -10,
+		-20, -10, -10, -10, -10, -10, -10, -20
+	},
+	[6] = {
+		-30, -40, -40, -50, -50, -40, -40, -30,
+		-30, -40, -40, -50, -50, -40, -40, -30,
+		-30, -40, -40, -50, -50, -40, -40, -30,
+		-30, -40, -40, -50, -50, -40, -40, -30,
+		-20, -30, -30, -40, -40, -30, -30, -20,
+		-10, -20, -20, -20, -20, -20, -20, -10,
+		20, 20, 0, 0, 0, 0, 20, 20,
+		20, 30, 10, 0, 0, 10, 30, 20
+	}
+}
+
+local Pos = {}
+Pos.__index = Pos
+
+local function sqOf(r, f)
+	return 21 + r * 10 + f
+end
+
+local function sqName(sq)
+	local f = (sq - 21) % 10
+	local r = math.floor((sq - 21) / 10)
+	return FILES:sub(f + 1, f + 1) .. tostring(r + 1)
+end
+
+function Pos.new()
+	local self = setmetatable({}, Pos)
+	local b = {}
+	for i = 0, 119 do
+		b[i] = OFF
+	end
+	for r = 0, 7 do
+		for f = 0, 7 do
+			b[sqOf(r, f)] = 0
+		end
+	end
+	self.b = b
+	self.side = 1
+	self.castle = 0
+	self.ep = nil
+	self.king = {}
+	return self
+end
+
+local FEN_PIECE = {p = 1, n = 2, b = 3, r = 4, q = 5, k = 6}
+
+function Pos.fromFEN(fen)
+	local self = Pos.new()
+	local place, side, cast, ep = fen:match("^(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
+	if not place then
+		return nil
+	end
+
+	local r, f = 7, 0
+	for ch in place:gmatch(".") do
+		if ch == "/" then
+			r = r - 1
+			f = 0
+		elseif ch:match("%d") then
+			f = f + tonumber(ch)
+		else
+			local lower = ch:lower()
+			local t = FEN_PIECE[lower]
+			if not t or r < 0 or f > 7 then
+				return nil
+			end
+			local col = (ch == lower) and -1 or 1
+			local sq = sqOf(r, f)
+			self.b[sq] = col * t
+			if t == 6 then
+				self.king[col] = sq
+			end
+			f = f + 1
+		end
+	end
+
+	self.side = (side == "w") and 1 or -1
+
+	local c = 0
+	if cast:find("K", 1, true) then c = c + 1 end
+	if cast:find("Q", 1, true) then c = c + 2 end
+	if cast:find("k", 1, true) then c = c + 4 end
+	if cast:find("q", 1, true) then c = c + 8 end
+	self.castle = c
+
+	if ep and ep ~= "-" and #ep == 2 then
+		local ef = ep:byte(1) - 97
+		local er = (tonumber(ep:sub(2, 2)) or 1) - 1
+		self.ep = sqOf(er, ef)
+	end
+
+	if not self.king[1] or not self.king[-1] then
+		return nil
+	end
+	return self
+end
+
+-- هل المربع sq متهاجَم من اللون by (1 = أبيض، -1 = أسود)
+function Pos:attacked(sq, by)
+	local b = self.b
+	if b[sq - by * 10 + 1] == by or b[sq - by * 10 - 1] == by then
+		return true
+	end
+	for i = 1, 8 do
+		if b[sq + KN[i]] == by * 2 then
+			return true
+		end
+		if b[sq + KI[i]] == by * 6 then
+			return true
+		end
+	end
+	for i = 1, 4 do
+		local o = BI[i]
+		local t = sq + o
+		while b[t] == 0 do
+			t = t + o
+		end
+		local p = b[t]
+		if p == by * 3 or p == by * 5 then
+			return true
+		end
+		o = RO[i]
+		t = sq + o
+		while b[t] == 0 do
+			t = t + o
+		end
+		p = b[t]
+		if p == by * 4 or p == by * 5 then
+			return true
+		end
+	end
+	return false
+end
+
+-- حركات (pseudo-legal): { from, to, flag, promo }  flag: 1 = دفع مزدوج، 2 = en passant، 3 = تبييت
+function Pos:gen(capsOnly)
+	local b, s = self.b, self.side
+	local list, n = {}, 0
+
+	for r = 0, 7 do
+		for f = 0, 7 do
+			local sq = 21 + r * 10 + f
+			local p = b[sq]
+			if p ~= 0 and p * s > 0 then
+				local t = p * s
+				if t == 1 then
+					local dir = s * 10
+					local promoR = (s == 1) and 6 or 1
+					local startR = (s == 1) and 1 or 6
+					local to = sq + dir
+					if not capsOnly and b[to] == 0 then
+						n = n + 1
+						list[n] = {sq, to, nil, r == promoR}
+						if r == startR and b[to + dir] == 0 then
+							n = n + 1
+							list[n] = {sq, to + dir, 1}
+						end
+					end
+					for c = -1, 1, 2 do
+						local to2 = sq + dir + c
+						local tp = b[to2]
+						if tp ~= 0 and tp ~= OFF and tp * s < 0 then
+							n = n + 1
+							list[n] = {sq, to2, nil, r == promoR}
+						elseif tp == 0 and to2 == self.ep then
+							n = n + 1
+							list[n] = {sq, to2, 2}
+						end
+					end
+				elseif t == 2 or t == 6 then
+					local offs = (t == 2) and KN or KI
+					for i = 1, 8 do
+						local to = sq + offs[i]
+						local tp = b[to]
+						if tp == 0 then
+							if not capsOnly then
+								n = n + 1
+								list[n] = {sq, to}
+							end
+						elseif tp ~= OFF and tp * s < 0 then
+							n = n + 1
+							list[n] = {sq, to}
+						end
+					end
+					if t == 6 and not capsOnly and sq == ((s == 1) and 25 or 95) then
+						local kbit = (s == 1) and 1 or 4
+						local qbit = (s == 1) and 2 or 8
+						local rook = s * 4
+						if bit32.band(self.castle, kbit) ~= 0 and b[sq + 1] == 0 and b[sq + 2] == 0 and b[sq + 3] == rook
+							and not self:attacked(sq, -s) and not self:attacked(sq + 1, -s) and not self:attacked(sq + 2, -s) then
+							n = n + 1
+							list[n] = {sq, sq + 2, 3}
+						end
+						if bit32.band(self.castle, qbit) ~= 0 and b[sq - 1] == 0 and b[sq - 2] == 0 and b[sq - 3] == 0 and b[sq - 4] == rook
+							and not self:attacked(sq, -s) and not self:attacked(sq - 1, -s) and not self:attacked(sq - 2, -s) then
+							n = n + 1
+							list[n] = {sq, sq - 2, 3}
+						end
+					end
+				else
+					local offs = (t == 3) and BI or ((t == 4) and RO or KI)
+					for i = 1, #offs do
+						local o = offs[i]
+						local to = sq + o
+						while b[to] == 0 do
+							if not capsOnly then
+								n = n + 1
+								list[n] = {sq, to}
+							end
+							to = to + o
+						end
+						local tp = b[to]
+						if tp ~= OFF and tp * s < 0 then
+							n = n + 1
+							list[n] = {sq, to}
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return list
+end
+
+function Pos:make(m)
+	local b, s = self.b, self.side
+	local from, to, flag, promo = m[1], m[2], m[3], m[4]
+	local piece = b[from]
+	local u = {self.castle, self.ep, b[to], nil}
+
+	self.ep = nil
+	b[to] = piece
+	b[from] = 0
+	if promo then
+		b[to] = s * 5
+	end
+
+	if flag == 2 then
+		local c = to - s * 10
+		u[4] = b[c]
+		b[c] = 0
+	elseif flag == 1 then
+		self.ep = from + s * 10
+	elseif flag == 3 then
+		if to > from then
+			b[from + 1] = b[from + 3]
+			b[from + 3] = 0
+		else
+			b[from - 1] = b[from - 4]
+			b[from - 4] = 0
+		end
+	end
+
+	if piece * s == 6 then
+		self.king[s] = to
+	end
+
+	local cm = bit32.bor(CASTLE_MASK[from] or 0, CASTLE_MASK[to] or 0)
+	self.castle = bit32.band(self.castle, bit32.bnot(cm))
+	self.side = -s
+	return u
+end
+
+function Pos:unmake(m, u)
+	local b = self.b
+	local s = -self.side
+	self.side = s
+	local from, to, flag, promo = m[1], m[2], m[3], m[4]
+	local piece = b[to]
+	if promo then
+		piece = s
+	end
+	b[from] = piece
+	b[to] = u[3]
+
+	if flag == 2 then
+		b[to - s * 10] = u[4]
+	elseif flag == 3 then
+		if to > from then
+			b[from + 3] = b[from + 1]
+			b[from + 1] = 0
+		else
+			b[from - 4] = b[from - 1]
+			b[from - 1] = 0
+		end
+	end
+
+	if piece * s == 6 then
+		self.king[s] = from
+	end
+	self.castle = u[1]
+	self.ep = u[2]
+end
+
+function Pos:legal()
+	local out = {}
+	local s = self.side
+	local moves = self:gen(false)
+	for i = 1, #moves do
+		local m = moves[i]
+		local u = self:make(m)
+		if not self:attacked(self.king[s], -s) then
+			out[#out + 1] = m
+		end
+		self:unmake(m, u)
+	end
+	return out
+end
+
+local function uciToMove(pos, uci)
+	if type(uci) ~= "string" or #uci < 4 then
+		return nil
+	end
+	local wanted = uci:sub(1, 4)
+	for _, m in ipairs(pos:legal()) do
+		if sqName(m[1]) .. sqName(m[2]) == wanted then
+			return m
+		end
+	end
+	return nil
+end
+
+local function evaluate(pos)
+	local b = pos.b
+	local score = 0
+	for r = 0, 7 do
+		for f = 0, 7 do
+			local p = b[21 + r * 10 + f]
+			if p ~= 0 then
+				local col = (p > 0) and 1 or -1
+				local t = p * col
+				local v = PV[t]
+				local pst = PST[t]
+				if pst then
+					local idx = (col == 1) and ((7 - r) * 8 + f + 1) or (r * 8 + f + 1)
+					v = v + pst[idx]
+				end
+				score = score + col * v
+			end
+		end
+	end
+	return score * pos.side
+end
+
+local nodes, aborted, startT, timeLimit, bestRoot = 0, false, 0, 3, nil
+
+local function orderMoves(pos, list)
+	local b = pos.b
+	for i = 1, #list do
+		local m = list[i]
+		local cap = b[m[2]]
+		local sc = 0
+		if cap ~= 0 then
+			sc = 1000 + 10 * PV[math.abs(cap)] - PV[math.abs(b[m[1]])]
+		end
+		if m[4] then
+			sc = sc + 800
+		end
+		m.sc = sc
+	end
+	table.sort(list, function(a, c)
+		return a.sc > c.sc
+	end)
+end
+
+local function tickNode()
+	nodes = nodes + 1
+	if nodes % 300 == 0 then
+		if os.clock() - startT > timeLimit then
+			aborted = true
+		elseif nodes % 600 == 0 then
+			task.wait() -- بيدّي اللعبة فرصة ترسم فريم كل شوية
+		end
+	end
+end
+
+local function quiesce(pos, alpha, beta, ply)
+	tickNode()
+	if aborted then
+		return 0
+	end
+	local stand = evaluate(pos)
+	if stand >= beta then
+		return beta
+	end
+	if stand > alpha then
+		alpha = stand
+	end
+	if ply > 6 then
+		return stand
+	end
+
+	local s = pos.side
+	local moves = pos:gen(true)
+	orderMoves(pos, moves)
+	for i = 1, #moves do
+		local m = moves[i]
+		local u = pos:make(m)
+		if not pos:attacked(pos.king[s], -s) then
+			local sc = -quiesce(pos, -beta, -alpha, ply + 1)
+			pos:unmake(m, u)
+			if aborted then
+				return 0
+			end
+			if sc >= beta then
+				return beta
+			end
+			if sc > alpha then
+				alpha = sc
+			end
+		else
+			pos:unmake(m, u)
+		end
+	end
+	return alpha
+end
+
+local function negamax(pos, depth, alpha, beta, ply)
+	tickNode()
+	if aborted then
+		return 0
+	end
+	if depth <= 0 then
+		return quiesce(pos, alpha, beta, 0)
+	end
+
+	local s = pos.side
+	local inCheck = pos:attacked(pos.king[s], -s)
+	local moves = pos:gen(false)
+	orderMoves(pos, moves)
+
+	local legal = 0
+	for i = 1, #moves do
+		local m = moves[i]
+		local u = pos:make(m)
+		if not pos:attacked(pos.king[s], -s) then
+			legal = legal + 1
+			local sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1)
+			pos:unmake(m, u)
+			if aborted then
+				return 0
+			end
+			if sc >= beta then
+				return beta
+			end
+			if sc > alpha then
+				alpha = sc
+				if ply == 0 then
+					bestRoot = m
+				end
+			end
+		else
+			pos:unmake(m, u)
+		end
+	end
+
+	if legal == 0 then
+		if inCheck then
+			return -MATE + ply
+		end
+		return 0
+	end
+	return alpha
+end
+
+local function localSearch(pos, maxDepth, seconds)
+	nodes, aborted, startT, timeLimit = 0, false, os.clock(), seconds
+	local best, bestScore = nil, 0
+	for d = 1, maxDepth do
+		bestRoot = nil
+		local sc = negamax(pos, d, -MATE - 1, MATE + 1, 0)
+		if aborted then
+			break
+		end
+		if bestRoot then
+			best, bestScore = bestRoot, sc
+		end
+		if math.abs(sc) > MATE - 100 then
+			break
+		end
+	end
+	if not best then
+		local l = pos:legal()
+		best = l[1]
+	end
+	return best, bestScore
+end
+
+-- ==========================================
+-- 2) Lichess + Stockfish أونلاين + المحرك الداخلي
+-- ==========================================
+
+-- request() بيستنى الرد من غير ما يوقف اللعبة في أغلب الإكسيكيوترات، و HttpGet احتياطي
+local function httpGetRaw(url)
+	local req = (syn and syn.request) or (http and http.request) or http_request or request
+	if req then
+		local ok, r = pcall(req, {Url = url, Method = "GET"})
+		if ok and type(r) == "table" then
+			if type(r.Body) == "string" and #r.Body > 0 and (r.StatusCode == 200 or r.Success) then
+				return r.Body
+			end
+			return nil
+		end
+	end
+
+	local ok2, res = pcall(function()
+		return game:HttpGet(url)
+	end)
+	if ok2 and type(res) == "string" and #res > 0 then
+		return res
+	end
+	return nil
+end
+
+-- نفس الطلب بس بـ timeout: لو اتأخر نسيبه ونكمّل
+local function httpGet(url, timeout)
+	local result, done = nil, false
+	task.spawn(function()
+		result = httpGetRaw(url)
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < (timeout or 5) do
+		task.wait(0.05)
+	end
+	return result
+end
+
+local function decodeJson(body)
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(body)
+	end)
+	if ok and type(data) == "table" then
+		return data
+	end
+	return nil
+end
+
+local function askStockfishOnline(fen, depth)
+	local url = "https://stockfish.online/api/s/v2.php?fen=" .. HttpService:UrlEncode(fen) .. "&depth=" .. tostring(math.clamp(depth, 1, 15))
+	local body = httpGet(url, 6)
+	local data = body and decodeJson(body)
+	if not data or not data.success then
+		return nil
+	end
+	local mv = tostring(data.bestmove or ""):match("bestmove%s+(%S+)")
+	if not mv or #mv < 4 then
+		return nil
+	end
+	return mv, data.evaluation, data.mate
+end
+
+local function askLichess(fen)
+	local url = "https://lichess.org/api/cloud-eval?multiPv=1&fen=" .. HttpService:UrlEncode(fen)
+	local body = httpGet(url, 4)
+	local data = body and decodeJson(body)
+	local pv = data and data.pvs and data.pvs[1]
+	local mv = pv and pv.moves and tostring(pv.moves):match("^(%S+)")
+	if not mv or #mv < 4 then
+		return nil
+	end
+	return mv, pv.cp and (pv.cp / 100) or nil, pv.mate
+end
+
+local function formatEval(ev, mate)
+	if type(mate) == "number" and mate ~= 0 then
+		return "#" .. tostring(mate)
+	end
+	if type(ev) == "number" then
+		return string.format("%+.1f", ev)
+	end
+	return ""
+end
+
+-- بترجّع: uci, نص التقييم, اسم المصدر   (أو nil, سبب الفشل)
+local function computeBestMove(fen, strength, useOnline)
+	local pos = Pos.fromFEN(fen)
+	if not pos then
+		return nil, "bad FEN"
+	end
+
+	if useOnline then
+		-- Lichess الأول: سريع جدًا في المراكز المعروفة
+		local mv, ev, mate = askLichess(fen)
+		if mv and uciToMove(pos, mv) then
+			return mv, formatEval(ev, mate), "Lichess"
+		end
+		mv, ev, mate = askStockfishOnline(fen, strength)
+		if mv and uciToMove(pos, mv) then
+			return mv, formatEval(ev, mate), "Stockfish"
+		end
+	end
+
+	local depth = (strength <= 5) and 1 or ((strength <= 10) and 2 or 3)
+	local m, sc = localSearch(pos, depth, 1.5)
+	if not m then
+		return nil, "no legal moves"
+	end
+	local text
+	if math.abs(sc) > MATE - 100 then
+		text = (sc > 0) and "mate" or "mated"
+	else
+		text = formatEval(sc / 100, nil)
+	end
+	return sqName(m[1]) .. sqName(m[2]) .. (m[4] and "q" or ""), text, "Local"
+end
+
+-- ==========================================
+-- 3) الحفظ + التعرف على القطع (الأسماء / الرموز)
+-- ==========================================
+local MAP_FILE = "CHESS_Engine_map.json"
+local mapping = {} -- key -> { s = "A"|"B", t = "p".."k" }  أو { ig = true }
+
+local function loadMapping()
+	if isfile and readfile then
+		local ok, data = pcall(function()
+			if isfile(MAP_FILE) then
+				return HttpService:JSONDecode(readfile(MAP_FILE))
+			end
+		end)
+		if ok and type(data) == "table" then
+			mapping = data
+		end
+	end
+end
+
+local function saveMapping()
+	if writefile then
+		pcall(function()
+			writefile(MAP_FILE, HttpService:JSONEncode(mapping))
+		end)
+	end
+end
+loadMapping()
+
+local WORDS = {
+	{"pawn", "p"}, {"knight", "n"}, {"horse", "n"}, {"bishop", "b"},
+	{"rook", "r"}, {"castle", "r"}, {"queen", "q"}, {"king", "k"}
+}
+local GLYPH = {
+	["♔"] = "k", ["♕"] = "q", ["♖"] = "r", ["♗"] = "b", ["♘"] = "n", ["♙"] = "p",
+	["♚"] = "k", ["♛"] = "q", ["♜"] = "r", ["♝"] = "b", ["♞"] = "n", ["♟"] = "p"
+}
+
+local function typeFromName(name)
+	local s = tostring(name):lower()
+	local _, t = s:match("^([wb])[_%-%s]?([pnbrqk])$")
+	if t then
+		return t
+	end
+	for _, w in ipairs(WORDS) do
+		if s:find(w[1], 1, true) then
+			return w[2]
+		end
+	end
+	return nil
+end
+
+local function hex2(n)
+	return string.format("%02x", math.floor(n * 255 + 0.5))
+end
+
+local function pieceKey(obj)
+	if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+		if obj.Image == "" or obj.ImageTransparency > 0.9 then
+			return nil
+		end
+		local c = obj.ImageColor3
+		local ro, rs = obj.ImageRectOffset, obj.ImageRectSize
+		return string.format("%s|%d,%d|%d,%d|%s%s%s", obj.Image, math.floor(ro.X), math.floor(ro.Y),
+			math.floor(rs.X), math.floor(rs.Y), hex2(c.R), hex2(c.G), hex2(c.B))
+	elseif obj:IsA("TextLabel") or obj:IsA("TextButton") then
+		-- حروف وأرقام إحداثيات الرقعة (a..h / 1..8) مش قطع
+		local pn = obj.Parent and obj.Parent.Name:lower() or ""
+		local nm = obj.Name:lower()
+		if pn:find("coord", 1, true) or nm:find("^file") or nm:find("^rank") then
+			return nil
+		end
+		local t = obj.Text
+		if t == "" or #t > 6 or obj.TextTransparency > 0.9 then
+			return nil
+		end
+		if not GLYPH[t] and not t:match("^[wbWB]?[pnbrqkPNBRQK]$") then
+			return nil
+		end
+		local c = obj.TextColor3
+		return "T:" .. t .. "|" .. hex2(c.R) .. hex2(c.G) .. hex2(c.B)
+	end
+	return nil
+end
+
+local function typeHint(obj)
+	if obj:IsA("TextLabel") or obj:IsA("TextButton") then
+		local g = GLYPH[obj.Text]
+		if g then
+			return g
+		end
+	end
+	return typeFromName(obj.Name) or (obj.Parent and typeFromName(obj.Parent.Name)) or nil
+end
+
+-- ==========================================
+-- 4) اكتشاف الرقعة (GUI) وقراءة القطع
+-- ==========================================
+local B = {ready = false}
+
+local function visibleChain(obj)
+	local cur = obj
+	while cur and cur ~= game do
+		if cur:IsA("GuiObject") and not cur.Visible then
+			return false
+		end
+		if cur:IsA("LayerCollector") then
+			return cur.Enabled
+		end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local function eachGame(fn)
+	for _, gui in ipairs(playerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Enabled and not gui.Name:find("^ChessEngine") then
+			fn(gui)
+		end
+	end
+end
+
+local function collectSquareCandidates()
+	local list = {}
+	eachGame(function(gui)
+		for _, d in ipairs(gui:GetDescendants()) do
+			if d:IsA("GuiObject") and d.Visible and not d.Name:find("^ChessEngine") then
+				local sz = d.AbsoluteSize
+				if sz.X >= 14 and sz.X <= 260 and math.abs(sz.X - sz.Y) <= math.max(2, sz.X * 0.08) then
+					local p = d.AbsolutePosition
+					list[#list + 1] = {obj = d, gui = gui, w = sz.X, x = p.X + sz.X / 2, y = p.Y + sz.Y / 2}
+				end
+			end
+		end
+	end)
+	return list
+end
+
+local function clusterAxis(vals, tol)
+	table.sort(vals)
+	local clusters = {}
+	for _, v in ipairs(vals) do
+		local last = clusters[#clusters]
+		if last and v - last.sum / last.n <= tol then
+			last.sum = last.sum + v
+			last.n = last.n + 1
+		else
+			clusters[#clusters + 1] = {sum = v, n = 1}
+		end
+	end
+	local out = {}
+	for i, c in ipairs(clusters) do
+		out[i] = c.sum / c.n
+	end
+	return out
+end
+
+local function axisRuns(centers, R)
+	local runs = {}
+	for i = 1, #centers - 7 do
+		local pitch = (centers[i + 7] - centers[i]) / 7
+		if pitch >= R * 0.9 and pitch <= R * 1.5 then
+			local ok = true
+			for k = 1, 6 do
+				if math.abs(centers[i + k] - (centers[i] + pitch * k)) > pitch * 0.2 then
+					ok = false
+					break
+				end
+			end
+			if ok then
+				runs[#runs + 1] = {centers[i], pitch}
+				if #runs >= 3 then
+					break
+				end
+			end
+		end
+	end
+	return runs
+end
+
+local function tryLattice(cands, R)
+	local objs = {}
+	for _, c in ipairs(cands) do
+		if math.abs(c.w - R) <= 2 then
+			objs[#objs + 1] = c
+		end
+	end
+	if #objs < 60 then
+		return nil
+	end
+
+	local xs, ys = {}, {}
+	for _, c in ipairs(objs) do
+		xs[#xs + 1] = c.x
+		ys[#ys + 1] = c.y
+	end
+	local xruns = axisRuns(clusterAxis(xs, R * 0.3), R)
+	local yruns = axisRuns(clusterAxis(ys, R * 0.3), R)
+
+	for _, xr in ipairs(xruns) do
+		for _, yr in ipairs(yruns) do
+			local squares, matched, gui = {}, 0, nil
+			for r = 0, 7 do
+				squares[r] = {}
+				for c = 0, 7 do
+					local tx, ty = xr[1] + xr[2] * c, yr[1] + yr[2] * r
+					local best, bd
+					for _, o in ipairs(objs) do
+						local d = math.abs(o.x - tx) + math.abs(o.y - ty)
+						if d < xr[2] * 0.5 and (not bd or d < bd) then
+							best, bd = o, d
+						end
+					end
+					if best then
+						squares[r][c] = best.obj
+						matched = matched + 1
+						gui = gui or best.gui
+					end
+				end
+			end
+			if matched >= 60 and squares[0][0] and squares[0][7] and squares[7][0] and squares[7][7] then
+				return squares, gui, matched
+			end
+		end
+	end
+	return nil
+end
+
+-- رقعة كصورة واحدة كبيرة والقطع فوقها
+local function tryBoardObject()
+	local bestObj, bestGui, bestCount
+	eachGame(function(gui)
+		for _, d in ipairs(gui:GetDescendants()) do
+			if d:IsA("GuiObject") and d.Visible and not d.Name:find("^ChessEngine") then
+				local sz = d.AbsoluteSize
+				if sz.X >= 150 and sz.X <= 1200 and math.abs(sz.X - sz.Y) <= sz.X * 0.04 then
+					local cell = sz.X / 8
+					local cnt = 0
+					for _, e in ipairs(d:GetDescendants()) do
+						if (e:IsA("ImageLabel") or e:IsA("ImageButton")) and e.Image ~= "" then
+							local es = e.AbsoluteSize.X
+							if es >= cell * 0.5 and es <= cell * 1.25 then
+								cnt = cnt + 1
+							end
+						end
+					end
+					if cnt >= 6 and (not bestCount or cnt > bestCount) then
+						bestObj, bestGui, bestCount = d, gui, cnt
+					end
+				end
+			end
+		end
+	end)
+	return bestObj, bestGui, bestCount
+end
+
+-- بترجّع: نجح؟ , أسطر للتقرير
+local function detectBoard()
+	local dbg = {}
+	B.ready, B.squares, B.obj, B.root, B.approx = false, nil, nil, nil, false
+
+	local cands = collectSquareCandidates()
+	local counts = {}
+	for _, c in ipairs(cands) do
+		local k = math.floor(c.w + 0.5)
+		counts[k] = (counts[k] or 0) + 1
+	end
+	local order = {}
+	for k, n in pairs(counts) do
+		order[#order + 1] = {k, n}
+	end
+	table.sort(order, function(a, b)
+		return a[2] > b[2]
+	end)
+	for i = 1, math.min(5, #order) do
+		dbg[#dbg + 1] = string.format("square-ish size %d px: %d objects", order[i][1], order[i][2])
+	end
+
+	for i = 1, math.min(4, #order) do
+		if order[i][2] >= 40 then
+			local squares, gui, matched = tryLattice(cands, order[i][1])
+			if squares then
+				B.ready, B.squares, B.root = true, squares, gui
+				dbg[#dbg + 1] = string.format("lattice FOUND: cell~%d px, matched %d/64, root=%s", order[i][1], matched, gui.Name)
+				return true, dbg
+			end
+		end
+	end
+
+	local obj, gui, cnt = tryBoardObject()
+	if obj then
+		B.ready, B.obj, B.root, B.approx = true, obj, gui, true
+		dbg[#dbg + 1] = string.format("single board object FOUND: %s (%d piece-like images), root=%s", obj:GetFullName(), cnt, gui.Name)
+		return true, dbg
+	end
+
+	dbg[#dbg + 1] = "board NOT found"
+	return false, dbg
+end
+
+-- مركز مربع (0,0) والمسافة بين المراكز
+local function lattice()
+	if B.squares then
+		local a, b2, c2 = B.squares[0][0], B.squares[0][7], B.squares[7][0]
+		if not (a and b2 and c2 and a.Parent and b2.Parent and c2.Parent) then
+			return nil
+		end
+		local pa = a.AbsolutePosition + a.AbsoluteSize / 2
+		local pb = b2.AbsolutePosition + b2.AbsoluteSize / 2
+		local pc = c2.AbsolutePosition + c2.AbsoluteSize / 2
+		return pa.X, pa.Y, (pb.X - pa.X) / 7, (pc.Y - pa.Y) / 7
+	elseif B.obj then
+		local o = B.obj
+		if not o.Parent then
+			return nil
+		end
+		local cx, cy = o.AbsoluteSize.X / 8, o.AbsoluteSize.Y / 8
+		return o.AbsolutePosition.X + cx / 2, o.AbsolutePosition.Y + cy / 2, cx, cy
+	end
+	return nil
+end
+
+-- بترجّع grid[row][col] = { key, obj }  + إحصائيات
+local function readGrid()
+	local cx0, cy0, px, py = lattice()
+	if not cx0 or not B.root or not B.root.Parent then
+		B.ready = false
+		return nil
+	end
+	local cell = math.min(math.abs(px), math.abs(py))
+
+	-- لو الرقعة كائن واحد نفحص جواه بس (أخف بكتير من فحص الواجهة كلها)
+	local scope = B.obj or B.root
+
+	local cands, keyCells = {}, {}
+	for _, d in ipairs(scope:GetDescendants()) do
+		if d:IsA("GuiObject") and d.Visible then
+			local key = pieceKey(d)
+			if key and not (mapping[key] and mapping[key].ig) then
+				local sz = d.AbsoluteSize
+				local m = math.max(sz.X, sz.Y)
+				if m >= cell * 0.35 and m <= cell * 1.3 then
+					local c = d.AbsolutePosition + sz / 2
+					local col = math.floor((c.X - cx0) / px + 0.5)
+					local row = math.floor((c.Y - cy0) / py + 0.5)
+					if col >= 0 and col <= 7 and row >= 0 and row <= 7 then
+						local dx, dy = c.X - (cx0 + col * px), c.Y - (cy0 + row * py)
+						local dist = math.sqrt(dx * dx + dy * dy)
+						if dist <= cell * 0.4 and visibleChain(d) then
+							local idx = row * 8 + col
+							cands[idx] = cands[idx] or {}
+							table.insert(cands[idx], {key = key, dist = dist, obj = d})
+							keyCells[key] = (keyCells[key] or 0) + 1
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local grid = {}
+	for r = 0, 7 do
+		grid[r] = {}
+	end
+	local stats = {keys = {}, unknownKeys = 0, pieces = 0}
+
+	for idx, list in pairs(cands) do
+		local filtered = {}
+		for _, c in ipairs(list) do
+			if keyCells[c.key] <= 16 then -- مفتاح بيتكرر أكتر من 16 مرة = خلفية مش قطعة
+				filtered[#filtered + 1] = c
+			end
+		end
+		if #filtered > 0 then
+			table.sort(filtered, function(a, b)
+				local ma = mapping[a.key] and 0 or 1
+				local mb = mapping[b.key] and 0 or 1
+				if ma ~= mb then
+					return ma < mb
+				end
+				return a.dist < b.dist
+			end)
+			local pick = filtered[1]
+			local row, col = math.floor(idx / 8), idx % 8
+			grid[row][col] = {key = pick.key, obj = pick.obj}
+			stats.pieces = stats.pieces + 1
+			local k = stats.keys[pick.key]
+			if not k then
+				k = {n = 0, obj = pick.obj, rowSum = 0}
+				stats.keys[pick.key] = k
+				if not mapping[pick.key] then
+					stats.unknownKeys = stats.unknownKeys + 1
+				end
+			end
+			k.n = k.n + 1
+			k.rowSum = k.rowSum + row
+		end
+	end
+
+	return grid, stats
+end
+
+local function buildCells(grid)
+	local cells = {}
+	for r = 0, 7 do
+		cells[r] = {}
+		for c = 0, 7 do
+			local e = grid[r][c]
+			if e then
+				local m = mapping[e.key]
+				if m and m.t then
+					cells[r][c] = {s = m.s, t = m.t, key = e.key}
+				end
+			end
+		end
+	end
+	return cells
+end
+
+-- ==========================================
+-- 5) تحليل الوضع -> رقعة قياسية (أنا دايمًا الأبيض تحت)
+-- ==========================================
+local G = {
+	lastSig = nil, stable = 0, handledSig = nil, force = false,
+	prevCells = nil, prevCb = nil, ep = nil,
+	rights = {K = true, Q = true, k = true, q = true},
+	reqId = 0, lastDetect = 0, calOpened = false
+}
+
+local START = {[0] = "RNBQKBNR", [1] = "PPPPPPPP", [6] = "pppppppp", [7] = "rnbqkbnr"}
+local function isStart(cb)
+	for r = 0, 7 do
+		for f = 0, 7 do
+			local want = START[r] and START[r]:sub(f + 1, f + 1) or nil
+			if cb[r][f] ~= want then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+local function analyze(cells)
+	local sum, cnt = {A = 0, B = 0}, {A = 0, B = 0}
+	for r = 0, 7 do
+		for c = 0, 7 do
+			local p = cells[r][c]
+			if p then
+				sum[p.s] = sum[p.s] + r
+				cnt[p.s] = cnt[p.s] + 1
+			end
+		end
+	end
+	if cnt.A == 0 or cnt.B == 0 then
+		return nil, "Only one side's pieces found (check Calibrate)"
+	end
+
+	local me = (sum.A / cnt.A > sum.B / cnt.B) and "A" or "B" -- اللي تحت
+	if S.side == "top" then
+		me = (me == "A") and "B" or "A"
+	end
+	local opp = (me == "A") and "B" or "A"
+	local meBottom = (sum[me] / cnt[me]) > (sum[opp] / cnt[opp])
+
+	local function build(flip)
+		local cb = {}
+		for r = 0, 7 do
+			cb[r] = {}
+		end
+		for r = 0, 7 do
+			for c = 0, 7 do
+				local p = cells[r][c]
+				if p then
+					local rank = meBottom and (7 - r) or r
+					local file = flip and (7 - c) or c
+					cb[rank][file] = (p.s == me) and p.t:upper() or p.t
+				end
+			end
+		end
+		return cb
+	end
+
+	local cb = build(false)
+	local mk, ok
+	for r = 0, 7 do
+		for f = 0, 7 do
+			if cb[r][f] == "K" then
+				if mk then return nil, "More than one king (check Calibrate)" end
+				mk = {r, f}
+			elseif cb[r][f] == "k" then
+				if ok then return nil, "More than one king (check Calibrate)" end
+				ok = {r, f}
+			end
+		end
+	end
+	if not mk or not ok then
+		return nil, "King not found (check Calibrate)"
+	end
+
+	local flip = (mk[1] == 0 and mk[2] == 3) or (not (mk[1] == 0 and mk[2] == 4) and ok[1] == 7 and ok[2] == 3)
+	if flip then
+		cb = build(true)
+	end
+
+	return {cb = cb, me = me, opp = opp, meBottom = meBottom, flip = flip}
+end
+
+local function detectMover(prev, curr)
+	if not prev then
+		return nil
+	end
+	local mover
+	for r = 0, 7 do
+		for c = 0, 7 do
+			local a, b = prev[r][c], curr[r][c]
+			if b and (not a or a.s ~= b.s or a.t ~= b.t) then
+				if mover and mover ~= b.s then
+					return nil
+				end
+				mover = b.s
+			end
+		end
+	end
+	return mover
+end
+
+local function detectEp(prev, cb)
+	if not prev then
+		return nil
+	end
+	for f = 0, 7 do
+		if prev[6][f] == "p" and cb[6][f] == nil and cb[4][f] == "p" and prev[4][f] == nil then
+			return FILES:sub(f + 1, f + 1) .. "6"
+		end
+	end
+	return nil
+end
+
+local function updateRights(cb)
+	local R = G.rights
+	R.K = R.K and cb[0][4] == "K" and cb[0][7] == "R"
+	R.Q = R.Q and cb[0][4] == "K" and cb[0][0] == "R"
+	R.k = R.k and cb[7][4] == "k" and cb[7][7] == "r"
+	R.q = R.q and cb[7][4] == "k" and cb[7][0] == "r"
+end
+
+local function rightsString()
+	local R = G.rights
+	local s = (R.K and "K" or "") .. (R.Q and "Q" or "") .. (R.k and "k" or "") .. (R.q and "q" or "")
+	return (s == "") and "-" or s
+end
+
+local function buildFEN(cb)
+	local rows = {}
+	for r = 7, 0, -1 do
+		local row, empty = "", 0
+		for f = 0, 7 do
+			local ch = cb[r][f]
+			if ch then
+				if empty > 0 then
+					row = row .. tostring(empty)
+					empty = 0
+				end
+				row = row .. ch
+			else
+				empty = empty + 1
+			end
+		end
+		if empty > 0 then
+			row = row .. tostring(empty)
+		end
+		rows[#rows + 1] = row
+	end
+	return table.concat(rows, "/") .. " w " .. rightsString() .. " " .. (G.ep or "-") .. " 0 1"
+end
+
+-- ==========================================
+-- 6) UI + السهم
+-- ==========================================
+local function mk(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	if parent then
+		o.Parent = parent
+	end
+	return o
+end
+
+local function corner(o, r)
+	return mk("UICorner", {CornerRadius = UDim.new(0, r)}, o)
+end
+
+local function stroke(o, color, th)
+	return mk("UIStroke", {Color = color, Thickness = th or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, o)
+end
+
+local function label(parent, text, size, color, font, xa)
+	return mk("TextLabel", {
+		BackgroundTransparency = 1, Text = text, TextSize = size or 12, TextColor3 = color or theme.text,
+		Font = font or Enum.Font.GothamSemibold, TextXAlignment = xa or Enum.TextXAlignment.Left, ZIndex = 5
+	}, parent)
+end
+
+local function button(parent, text, bg, fg, onClick)
+	local b = mk("TextButton", {
+		BackgroundColor3 = bg, Text = text, TextColor3 = fg or theme.text, Font = Enum.Font.GothamBold,
+		TextSize = 12, AutoButtonColor = false, ZIndex = 6
+	}, parent)
+	corner(b, 8)
+	if onClick then
+		b.MouseButton1Click:Connect(onClick)
+	end
+	return b
+end
+
+local guiParent = getGuiParent()
+menuGui = mk("ScreenGui", {Name = "ChessEngineUI", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1000}, guiParent)
+arrowGui = mk("ScreenGui", {Name = "ChessEngineArrow", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999}, guiParent)
+
+-- ---- حالة ----
+local statusLabel = nil
+local function setStatus(text, color)
+	if statusLabel then
+		statusLabel.Text = text
+		statusLabel.TextColor3 = color or theme.sub
+	end
+end
+
+-- ---- السهم ----
+-- الحاوية بتتنقل جوه نفس ScreenGui بتاع اللعبة أول ما نلاقي الرقعة،
+-- فبتاخد نفس نقطة الأصل (وبكده مفيش إزاحة بسبب الشريط العلوي)
+arrowRoot = mk("Frame", {
+	Name = "ChessEngineArrowRoot", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+	Active = false, ZIndex = 998
+}, arrowGui)
+pcall(function()
+	arrowRoot.Interactable = false
+end)
+
+local function lineFrame()
+	local f = mk("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = theme.arrow, BackgroundTransparency = 0.12,
+		BorderSizePixel = 0, Visible = false, ZIndex = 1000, Active = false
+	}, arrowRoot)
+	return f
+end
+local shaft, wingL, wingR = lineFrame(), lineFrame(), lineFrame()
+local function boxFrame(color)
+	local f = mk("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = color, BackgroundTransparency = 0.65,
+		BorderSizePixel = 0, Visible = false, ZIndex = 999, Active = false
+	}, arrowRoot)
+	corner(f, 6)
+	stroke(f, color, 2)
+	return f
+end
+local boxFrom, boxTo = boxFrame(Color3.fromRGB(255, 220, 90)), boxFrame(theme.arrow)
+
+local function clearArrow()
+	shaft.Visible, wingL.Visible, wingR.Visible = false, false, false
+	boxFrom.Visible, boxTo.Visible = false, false
+end
+
+local function setLine(frame, p1, p2, thickness)
+	local d = p2 - p1
+	frame.Size = UDim2.fromOffset(d.Magnitude, thickness)
+	frame.Position = UDim2.fromOffset((p1.X + p2.X) / 2, (p1.Y + p2.Y) / 2)
+	frame.Rotation = math.deg(math.atan2(d.Y, d.X))
+	frame.Visible = true
+end
+
+local function rot(v, a)
+	return Vector2.new(v.X * math.cos(a) - v.Y * math.sin(a), v.X * math.sin(a) + v.Y * math.cos(a))
+end
+
+local function drawArrow(p1, p2, cell)
+	local d = p2 - p1
+	if d.Magnitude < 2 then
+		return
+	end
+	local u = d.Unit
+	local th = math.max(5, cell * 0.16)
+	local headLen = cell * 0.45
+
+	for _, f in ipairs({shaft, wingL, wingR}) do
+		local c = f:FindFirstChildOfClass("UICorner")
+		if not c then
+			corner(f, math.floor(th / 2))
+		end
+	end
+
+	setLine(shaft, p1, p2 - u * (headLen * 0.4), th)
+	setLine(wingL, p2, p2 + rot(-u, math.rad(28)) * headLen, th)
+	setLine(wingR, p2, p2 + rot(-u, -math.rad(28)) * headLen, th)
+
+	local bs = cell * 0.94
+	boxFrom.Size, boxTo.Size = UDim2.fromOffset(bs, bs), UDim2.fromOffset(bs, bs)
+	boxFrom.Position = UDim2.fromOffset(p1.X, p1.Y)
+	boxTo.Position = UDim2.fromOffset(p2.X, p2.Y)
+	boxFrom.Visible, boxTo.Visible = true, true
+end
+
+local function showMove(uci, an)
+	if not B.root then
+		return false
+	end
+
+	-- انقل حاوية السهم جوه واجهة اللعبة نفسها
+	if arrowRoot.Parent ~= B.root then
+		pcall(function()
+			arrowRoot.Parent = B.root
+		end)
+		if arrowRoot.Parent ~= B.root then
+			return false
+		end
+		task.wait() -- فريم واحد عشان الإحداثيات تتحدّث
+	end
+
+	local cx0, cy0, px, py = lattice()
+	if not cx0 then
+		return false
+	end
+
+	-- نقطة أصل الحاوية (بتتعوّض تلقائي لو الواجهة فيها إزاحة)
+	local O = arrowRoot.AbsolutePosition
+
+	local f1, r1 = uci:byte(1) - 97, (tonumber(uci:sub(2, 2)) or 1) - 1
+	local f2, r2 = uci:byte(3) - 97, (tonumber(uci:sub(4, 4)) or 1) - 1
+	local function pt(f, r)
+		local col = an.flip and (7 - f) or f
+		local row = an.meBottom and (7 - r) or r
+		return Vector2.new(cx0 + col * px - O.X, cy0 + row * py - O.Y)
+	end
+	drawArrow(pt(f1, r1), pt(f2, r2), math.min(math.abs(px), math.abs(py)))
+	return true
+end
+
+-- ---- أدوات السحب ----
+local function sameInput(active, input)
+	if active.UserInputType == Enum.UserInputType.Touch then
+		return input == active
+	end
+	return input.UserInputType == Enum.UserInputType.MouseButton1
+end
+
+local function makeDraggable(handle, target)
+	local active, startPos, startTarget, moved = nil, Vector2.new(0, 0), UDim2.new(), 0
+
+	handle.InputBegan:Connect(function(input)
+		if active then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			active = input
+			startPos = Vector2.new(input.Position.X, input.Position.Y)
+			startTarget = target.Position
+			moved = 0
+		end
+	end)
+
+	track(UserInputService.InputChanged:Connect(function(input)
+		if not active then
+			return
+		end
+		local valid
+		if active.UserInputType == Enum.UserInputType.Touch then
+			valid = (input == active)
+		else
+			valid = (input.UserInputType == Enum.UserInputType.MouseMovement)
+		end
+		if valid then
+			local d = Vector2.new(input.Position.X, input.Position.Y) - startPos
+			moved = math.max(moved, d.Magnitude)
+			target.Position = UDim2.new(startTarget.X.Scale, startTarget.X.Offset + d.X, startTarget.Y.Scale, startTarget.Y.Offset + d.Y)
+		end
+	end))
+
+	track(UserInputService.InputEnded:Connect(function(input)
+		if active and sameInput(active, input) then
+			active = nil
+		end
+	end))
+
+	return function()
+		return moved
+	end
+end
+
+local function bindDrag(hit, onUpdate)
+	local active = nil
+	hit.InputBegan:Connect(function(input)
+		if active then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			active = input
+			onUpdate(input.Position)
+		end
+	end)
+	track(UserInputService.InputChanged:Connect(function(input)
+		if not active then
+			return
+		end
+		local valid
+		if active.UserInputType == Enum.UserInputType.Touch then
+			valid = (input == active)
+		else
+			valid = (input.UserInputType == Enum.UserInputType.MouseMovement)
+		end
+		if valid then
+			onUpdate(input.Position)
+		end
+	end))
+	track(UserInputService.InputEnded:Connect(function(input)
+		if active and sameInput(active, input) then
+			active = nil
+		end
+	end))
+end
+
+-- ---- اللوحة الرئيسية ----
+local panel = mk("Frame", {
+	Name = "Panel", Size = UDim2.fromOffset(300, 296), Position = UDim2.new(0, 10, 0, 50),
+	BackgroundColor3 = theme.bg, BorderSizePixel = 0, Active = true, ZIndex = 2
+}, menuGui)
+corner(panel, 14)
+stroke(panel, theme.border, 1.5)
+
+local titleBar = mk("Frame", {Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = theme.surface, BorderSizePixel = 0, ZIndex = 3}, panel)
+corner(titleBar, 14)
+mk("Frame", {Size = UDim2.new(1, 0, 0, 12), Position = UDim2.new(0, 0, 1, -12), BackgroundColor3 = theme.surface, BorderSizePixel = 0, ZIndex = 3}, titleBar)
+local title = label(titleBar, "CHESS-Engine", 14, theme.text, Enum.Font.GothamBold)
+title.Size = UDim2.new(1, -90, 1, 0)
+title.Position = UDim2.new(0, 14, 0, 0)
+
+local minBtn = button(titleBar, "-", theme.surfaceLight, theme.text)
+minBtn.Size, minBtn.Position, minBtn.TextSize = UDim2.fromOffset(28, 28), UDim2.new(1, -68, 0.5, -14), 15
+local closeBtn = button(titleBar, "X", theme.danger, Color3.new(1, 1, 1), shutdown)
+closeBtn.Size, closeBtn.Position, closeBtn.TextSize = UDim2.fromOffset(28, 28), UDim2.new(1, -34, 0.5, -14), 14
+
+makeDraggable(titleBar, panel)
+
+-- Engine ON/OFF
+local engLbl = label(panel, "Engine", 13, theme.text, Enum.Font.GothamBold)
+engLbl.Size, engLbl.Position = UDim2.fromOffset(100, 30), UDim2.fromOffset(14, 46)
+
+local engBtn = button(panel, "OFF", theme.surfaceLight, theme.sub)
+engBtn.Size, engBtn.Position = UDim2.fromOffset(92, 30), UDim2.new(1, -106, 0, 46)
+stroke(engBtn, theme.border, 1)
+
+statusLabel = label(panel, "Engine is off.", 12, theme.sub, Enum.Font.Gotham)
+statusLabel.Size, statusLabel.Position = UDim2.new(1, -28, 0, 44), UDim2.fromOffset(14, 82)
+statusLabel.TextWrapped = true
+statusLabel.TextYAlignment = Enum.TextYAlignment.Top
+
+-- سلايدر القوة
+local strLbl = label(panel, "Strength", 12, theme.text)
+strLbl.Size, strLbl.Position = UDim2.fromOffset(100, 20), UDim2.fromOffset(14, 134)
+local strVal = label(panel, tostring(S.strength), 12, theme.accent, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+strVal.Size, strVal.Position = UDim2.fromOffset(80, 20), UDim2.new(1, -94, 0, 134)
+
+local bar = mk("Frame", {Size = UDim2.new(1, -28, 0, 8), Position = UDim2.fromOffset(14, 164), BackgroundColor3 = theme.surfaceLight, BorderSizePixel = 0, ZIndex = 4}, panel)
+corner(bar, 4)
+local p0 = (S.strength - 1) / 14
+local fill = mk("Frame", {Size = UDim2.new(p0, 0, 1, 0), BackgroundColor3 = theme.accent, BorderSizePixel = 0, ZIndex = 5}, bar)
+corner(fill, 4)
+local knob = mk("Frame", {Size = UDim2.fromOffset(18, 18), Position = UDim2.new(p0, -9, 0.5, -9), BackgroundColor3 = theme.text, BorderSizePixel = 0, ZIndex = 6}, bar)
+corner(knob, 9)
+stroke(knob, theme.accent, 2)
+local barHit = mk("TextButton", {Size = UDim2.new(1, 20, 0, 34), Position = UDim2.new(0, -10, 0.5, -17), BackgroundTransparency = 1, Text = "", ZIndex = 7}, bar)
+bindDrag(barHit, function(pos)
+	local p = math.clamp((pos.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+	S.strength = math.floor(1 + p * 14 + 0.5)
+	local sp = (S.strength - 1) / 14
+	fill.Size = UDim2.new(sp, 0, 1, 0)
+	knob.Position = UDim2.new(sp, -9, 0.5, -9)
+	strVal.Text = tostring(S.strength)
+end)
+
+-- الجنب
+local sideLbl = label(panel, "Side", 12, theme.text)
+sideLbl.Size, sideLbl.Position = UDim2.fromOffset(60, 28), UDim2.fromOffset(14, 184)
+local sideAuto = button(panel, "Auto", theme.accent, Color3.new(1, 1, 1))
+sideAuto.Size, sideAuto.Position = UDim2.fromOffset(80, 28), UDim2.new(1, -176, 0, 184)
+local sideTop = button(panel, "Top", theme.surfaceLight, theme.sub)
+sideTop.Size, sideTop.Position = UDim2.fromOffset(80, 28), UDim2.new(1, -92, 0, 184)
+
+local function refreshSide()
+	local a = (S.side == "auto")
+	sideAuto.BackgroundColor3 = a and theme.accent or theme.surfaceLight
+	sideAuto.TextColor3 = a and Color3.new(1, 1, 1) or theme.sub
+	sideTop.BackgroundColor3 = a and theme.surfaceLight or theme.accent
+	sideTop.TextColor3 = a and theme.sub or Color3.new(1, 1, 1)
+	G.handledSig = nil
+end
+sideAuto.MouseButton1Click:Connect(function() S.side = "auto"; refreshSide() end)
+sideTop.MouseButton1Click:Connect(function() S.side = "top"; refreshSide() end)
+
+-- أونلاين (Lichess + Stockfish)
+local onLbl = label(panel, "Online engines", 12, theme.text)
+onLbl.Size, onLbl.Position = UDim2.fromOffset(150, 28), UDim2.fromOffset(14, 218)
+local onBtn = button(panel, "ON", theme.success, Color3.fromRGB(12, 16, 20))
+onBtn.Size, onBtn.Position = UDim2.fromOffset(62, 26), UDim2.new(1, -76, 0, 219)
+onBtn.MouseButton1Click:Connect(function()
+	S.useOnline = not S.useOnline
+	onBtn.Text = S.useOnline and "ON" or "OFF"
+	onBtn.BackgroundColor3 = S.useOnline and theme.success or theme.surfaceLight
+	onBtn.TextColor3 = S.useOnline and Color3.fromRGB(12, 16, 20) or theme.sub
+	G.handledSig = nil
+end)
+
+-- أزرار تحت
+local analyzeBtn = button(panel, "Analyze", theme.accent, Color3.new(1, 1, 1))
+analyzeBtn.Size, analyzeBtn.Position = UDim2.fromOffset(88, 30), UDim2.fromOffset(14, 254)
+local scanBtn = button(panel, "Scan", theme.surfaceLight, theme.text)
+scanBtn.Size, scanBtn.Position = UDim2.fromOffset(88, 30), UDim2.fromOffset(106, 254)
+stroke(scanBtn, theme.border, 1)
+local calBtn = button(panel, "Calibrate", theme.surfaceLight, theme.text)
+calBtn.Size, calBtn.Position = UDim2.fromOffset(88, 30), UDim2.fromOffset(198, 254)
+stroke(calBtn, theme.border, 1)
+
+-- الدائرة العائمة
+local bubble = mk("TextButton", {
+	Name = "Bubble", Size = UDim2.fromOffset(52, 52), Position = UDim2.new(0, 14, 0, 120), BackgroundColor3 = theme.surface,
+	Text = "♘", TextColor3 = theme.text, Font = Enum.Font.GothamBold, TextSize = 14, AutoButtonColor = false,
+	Visible = false, ZIndex = 20
+}, menuGui)
+corner(bubble, 26)
+stroke(bubble, theme.accent, 2.4)
+local bubbleMoved = makeDraggable(bubble, bubble)
+
+bubble.MouseButton1Click:Connect(function()
+	if bubbleMoved() < 8 then
+		bubble.Visible = false
+		panel.Visible = true
+	end
+end)
+minBtn.MouseButton1Click:Connect(function()
+	panel.Visible = false
+	bubble.Position = panel.Position
+	bubble.Visible = true
+end)
+
+-- ---- نوافذ منبثقة (Calibrate / Report) ----
+local function makeModal(titleText, w, h)
+	local m = mk("Frame", {
+		Size = UDim2.fromOffset(w, h), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		BackgroundColor3 = theme.bg, BorderSizePixel = 0, Active = true, Visible = false, ZIndex = 30
+	}, menuGui)
+	corner(m, 12)
+	stroke(m, theme.accent, 1.5)
+	local t = label(m, titleText, 13, theme.text, Enum.Font.GothamBold)
+	t.Size, t.Position, t.ZIndex = UDim2.new(1, -60, 0, 32), UDim2.fromOffset(12, 0), 31
+	local x = button(m, "X", theme.danger, Color3.new(1, 1, 1), function()
+		m.Visible = false
+	end)
+	x.Size, x.Position, x.ZIndex = UDim2.fromOffset(26, 24), UDim2.new(1, -34, 0, 4), 32
+	local scroll = mk("ScrollingFrame", {
+		Size = UDim2.new(1, -16, 1, -84), Position = UDim2.fromOffset(8, 36), BackgroundColor3 = theme.surface,
+		BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(0, 0, 0, 0), ZIndex = 31,
+		ScrollingDirection = Enum.ScrollingDirection.Y
+	}, m)
+	corner(scroll, 8)
+	return m, scroll
+end
+
+-- ---- Report ----
+local reportModal, reportScroll = makeModal("Scan Report", 330, 280)
+local reportBox = mk("TextBox", {
+	Size = UDim2.new(1, -8, 0, 20), Position = UDim2.fromOffset(4, 4), BackgroundTransparency = 1, Text = "",
+	TextColor3 = theme.text, Font = Enum.Font.Code, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, MultiLine = true, ClearTextOnFocus = false,
+	AutomaticSize = Enum.AutomaticSize.Y, ZIndex = 32
+}, reportScroll)
+reportBox:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+	reportScroll.CanvasSize = UDim2.new(0, 0, 0, reportBox.AbsoluteSize.Y + 10)
+end)
+local copyBtn = button(reportModal, "Copy", theme.accent, Color3.new(1, 1, 1), function()
+	if setclipboard then
+		pcall(setclipboard, reportBox.Text)
+		setStatus("Report copied.", theme.success)
+	else
+		setStatus("setclipboard not supported: long-press the report text to copy.", theme.danger)
+	end
+end)
+copyBtn.Size, copyBtn.Position, copyBtn.ZIndex = UDim2.new(1, -16, 0, 34), UDim2.new(0, 8, 1, -42), 32
+
+local function yn(v)
+	return v and "yes" or "NO"
+end
+
+local function shortKey(k)
+	if #k > 46 then
+		return k:sub(1, 46) .. ".."
+	end
+	return k
+end
+
+local function buildReport(dbg)
+	local L = {}
+	local function add(s)
+		L[#L + 1] = s
+	end
+	local okHttp, hf = pcall(function()
+		return game.HttpGet
+	end)
+	add("== CHESS-Engine report ==")
+	add(string.format("HttpGet:%s setclipboard:%s writefile:%s gethui:%s", yn(okHttp and hf ~= nil), yn(setclipboard ~= nil), yn(writefile ~= nil), yn(gethui ~= nil)))
+
+	add("")
+	add("-- ScreenGuis --")
+	eachGame(function(gui)
+		add(string.format("%s  (%d descendants)", gui.Name, #gui:GetDescendants()))
+	end)
+
+	add("")
+	add("-- Board detection --")
+	for _, l in ipairs(dbg or {}) do
+		add(l)
+	end
+
+	if B.ready then
+		local grid, stats = readGrid()
+		add("")
+		add("-- Pieces --")
+		if grid then
+			add(string.format("pieces found: %d   unique images: %d", stats.pieces, (function()
+				local n = 0
+				for _ in pairs(stats.keys) do n = n + 1 end
+				return n
+			end)()))
+			for key, k in pairs(stats.keys) do
+				local m = mapping[key]
+				local st = m and (m.t and (m.s .. ":" .. m.t) or "ignored") or "?"
+				add(string.format("[%s] x%d  %s  (obj=%s, parent=%s)", st, k.n, shortKey(key), k.obj.Name, k.obj.Parent and k.obj.Parent.Name or "nil"))
+			end
+		else
+			add("could not read the grid")
+		end
+	end
+	return table.concat(L, "\n")
+end
+
+local function showReport(dbg, extra)
+	local text = buildReport(dbg)
+	if extra then
+		text = text .. "\n\n-- Engine test --\n" .. extra
+	end
+	reportBox.Text = text
+	reportModal.Visible = true
+end
+
+scanBtn.MouseButton1Click:Connect(function()
+	setStatus("Scanning...", theme.accent)
+	task.spawn(function()
+		local _, dbg = detectBoard()
+		local startFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+		local a = askStockfishOnline(startFen, 5)
+		local b = askLichess(startFen)
+		local extra = string.format("stockfish.online: %s\nlichess cloud: %s", a and ("OK " .. a) or "FAIL", b and ("OK " .. b) or "FAIL")
+		showReport(dbg, extra)
+		setStatus("Scan finished. Press Copy and send me the report if something is wrong.", theme.sub)
+	end)
+end)
+
+-- ---- Calibrate ----
+local calModal, calScroll = makeModal("Calibrate pieces", 330, 300)
+local calList = mk("UIListLayout", {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder}, calScroll)
+mk("UIPadding", {PaddingTop = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6)}, calScroll)
+calList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	calScroll.CanvasSize = UDim2.new(0, 0, 0, calList.AbsoluteContentSize.Y + 12)
+end)
+
+local TYPES = {"?", "p", "n", "b", "r", "q", "k", "x"}
+local TYPE_NAME = {["?"] = "?", p = "Pawn", n = "Knight", b = "Bishop", r = "Rook", q = "Queen", k = "King", x = "Ignore"}
+local calEntries = {}
+
+local function makeThumb(parent, obj)
+	local holder = mk("Frame", {Size = UDim2.fromOffset(40, 40), Position = UDim2.fromOffset(4, 3), BackgroundColor3 = Color3.fromRGB(96, 108, 132), BorderSizePixel = 0, ZIndex = 32}, parent)
+	corner(holder, 6)
+	local t
+	if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+		t = mk("ImageLabel", {
+			Image = obj.Image, ImageRectOffset = obj.ImageRectOffset, ImageRectSize = obj.ImageRectSize,
+			ImageColor3 = obj.ImageColor3, BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Fit, ZIndex = 33
+		}, holder)
+	else
+		t = mk("TextLabel", {Text = obj.Text, Font = obj.Font, TextColor3 = obj.TextColor3, TextScaled = true, BackgroundTransparency = 1, ZIndex = 33}, holder)
+	end
+	t.Size = UDim2.new(1, -4, 1, -4)
+	t.Position = UDim2.fromOffset(2, 2)
+end
+
+-- لو الرقعة في وضع البداية: نخمّن الأنواع من ترتيبها
+local function inferStart(grid)
+	for r = 2, 5 do
+		for c = 0, 7 do
+			if grid[r][c] then return nil end
+		end
+	end
+	for _, r in ipairs({0, 1, 6, 7}) do
+		for c = 0, 7 do
+			if not grid[r][c] then return nil end
+		end
+	end
+	local out = {}
+	local function side(backRow, pawnRow, s)
+		local kb = {}
+		for c = 0, 7 do
+			kb[c] = grid[backRow][c].key
+		end
+		if kb[0] ~= kb[7] or kb[1] ~= kb[6] or kb[2] ~= kb[5] or kb[3] == kb[4] then
+			return false
+		end
+		local pk = grid[pawnRow][0].key
+		for c = 1, 7 do
+			if grid[pawnRow][c].key ~= pk then return false end
+		end
+		out[kb[0]] = {s = s, t = "r"}
+		out[kb[1]] = {s = s, t = "n"}
+		out[kb[2]] = {s = s, t = "b"}
+		out[kb[3]] = {s = s, t = "q"}
+		out[kb[4]] = {s = s, t = "k"}
+		out[pk] = {s = s, t = "p"}
+		return true
+	end
+	if side(7, 6, "A") and side(0, 1, "B") then
+		return out
+	end
+	return nil
+end
+
+local function fillEntry(e, proposal)
+	e.t = proposal.t or "?"
+	if proposal.s then
+		e.s = proposal.s
+	end
+	e.typeBtn.Text = TYPE_NAME[e.t]
+	e.sideBtn.Text = (e.s == "A") and "Side A" or "Side B"
+end
+
+local function openCalibrate()
+	if not B.ready then
+		if not detectBoard() then
+			setStatus("Board not found. Open the chess game first.", theme.danger)
+			return
+		end
+	end
+	local grid, stats = readGrid()
+	if not grid then
+		setStatus("Could not read the board.", theme.danger)
+		return
+	end
+
+	for _, child in ipairs(calScroll:GetChildren()) do
+		if child:IsA("Frame") then
+			child:Destroy()
+		end
+	end
+	calEntries = {}
+
+	local keys = {}
+	for key in pairs(stats.keys) do
+		keys[#keys + 1] = key
+	end
+	table.sort(keys)
+
+	local start = inferStart(grid)
+
+	for i, key in ipairs(keys) do
+		local k = stats.keys[key]
+		local row = mk("Frame", {Size = UDim2.new(1, 0, 0, 46), BackgroundColor3 = theme.surfaceLight, BorderSizePixel = 0, LayoutOrder = i, ZIndex = 32}, calScroll)
+		corner(row, 8)
+		makeThumb(row, k.obj)
+		local cnt = label(row, "x" .. k.n, 12, theme.sub, Enum.Font.GothamBold)
+		cnt.Size, cnt.Position, cnt.ZIndex = UDim2.fromOffset(34, 46), UDim2.fromOffset(48, 0), 33
+
+		local e = {key = key, s = (k.rowSum / k.n > 3.5) and "A" or "B", t = "?"}
+		e.sideBtn = button(row, "", theme.surface, theme.text)
+		e.sideBtn.Size, e.sideBtn.Position, e.sideBtn.ZIndex = UDim2.fromOffset(62, 28), UDim2.new(1, -150, 0.5, -14), 33
+		e.typeBtn = button(row, "", theme.accent, Color3.new(1, 1, 1))
+		e.typeBtn.Size, e.typeBtn.Position, e.typeBtn.ZIndex = UDim2.fromOffset(76, 28), UDim2.new(1, -84, 0.5, -14), 33
+		stroke(e.sideBtn, theme.border, 1)
+
+		e.sideBtn.MouseButton1Click:Connect(function()
+			e.s = (e.s == "A") and "B" or "A"
+			e.sideBtn.Text = (e.s == "A") and "Side A" or "Side B"
+		end)
+		e.typeBtn.MouseButton1Click:Connect(function()
+			local idx = table.find(TYPES, e.t) or 1
+			e.t = TYPES[(idx % #TYPES) + 1]
+			e.typeBtn.Text = TYPE_NAME[e.t]
+		end)
+
+		local prop
+		if mapping[key] then
+			prop = mapping[key].ig and {t = "x"} or mapping[key]
+		elseif start and start[key] then
+			prop = start[key]
+		else
+			prop = {t = typeHint(k.obj)}
+		end
+		fillEntry(e, prop)
+		calEntries[#calEntries + 1] = e
+	end
+
+	if start then
+		setStatus("Start position detected: please confirm which piece is the KING and which is the QUEEN.", theme.accent)
+	else
+		setStatus("Set each piece type (tap the blue button). Side A = pieces at the bottom now.", theme.sub)
+	end
+	calModal.Visible = true
+end
+
+local autoFill = button(calModal, "Save", theme.success, Color3.fromRGB(12, 16, 20), function()
+	for _, e in ipairs(calEntries) do
+		if e.t == "x" then
+			mapping[e.key] = {ig = true}
+		elseif e.t ~= "?" then
+			mapping[e.key] = {s = e.s, t = e.t}
+		end
+	end
+	saveMapping()
+	G.handledSig = nil
+	G.prevCells, G.prevCb = nil, nil
+	calModal.Visible = false
+	setStatus("Saved. The engine will use this mapping.", theme.success)
+end)
+autoFill.Size, autoFill.Position, autoFill.ZIndex = UDim2.new(0.5, -12, 0, 34), UDim2.new(0, 8, 1, -42), 32
+
+local function resetMapping()
+	mapping = {}
+	saveMapping()
+	G.handledSig = nil
+	G.prevCells, G.prevCb = nil, nil
+	openCalibrate() -- بيعيد بناء القايمة بتخمين جديد
+	setStatus("Calibration reset. Set the pieces again.", theme.sub)
+end
+
+local resetBtn = button(calModal, "Reset", theme.surfaceLight, theme.text, resetMapping)
+resetBtn.Size, resetBtn.Position, resetBtn.ZIndex = UDim2.new(0.5, -12, 0, 34), UDim2.new(0.5, 4, 1, -42), 32
+stroke(resetBtn, theme.border, 1)
+
+calBtn.MouseButton1Click:Connect(openCalibrate)
+
+-- ==========================================
+-- 7) الحلقة الرئيسية
+-- ==========================================
+local function tick()
+	if not B.ready then
+		if os.clock() - G.lastDetect < 2 then
+			return
+		end
+		G.lastDetect = os.clock()
+		setStatus("Searching for the board...", theme.sub)
+		if not detectBoard() then
+			setStatus("Board not found. Open the chess game, then press Scan.", theme.danger)
+			return
+		end
+	end
+
+	local grid, stats = readGrid()
+	if not grid then
+		setStatus("Lost the board, searching again...", theme.sub)
+		return
+	end
+
+	local parts = {}
+	for r = 0, 7 do
+		for c = 0, 7 do
+			local e = grid[r][c]
+			parts[#parts + 1] = e and e.key or "."
+		end
+	end
+	local sig = table.concat(parts, "~")
+
+	if sig ~= G.lastSig then
+		G.lastSig = sig
+		G.stable = 0
+		return
+	end
+	G.stable = G.stable + 1
+	if G.stable < 2 then
+		return
+	end
+	if sig == G.handledSig and not G.force then
+		return
+	end
+
+	if stats.unknownKeys > 0 then
+		setStatus(string.format("%d unknown piece image(s). Press Calibrate.", stats.unknownKeys), theme.danger)
+		G.handledSig = sig
+		if not G.calOpened then
+			G.calOpened = true
+			openCalibrate()
+		end
+		return
+	end
+
+	local cells = buildCells(grid)
+	local an, why = analyze(cells)
+	if not an then
+		setStatus(why, theme.danger)
+		G.handledSig = sig
+		return
+	end
+
+	local force = G.force
+	G.force = false
+	G.handledSig = sig
+
+	if isStart(an.cb) then
+		G.rights = {K = true, Q = true, k = true, q = true}
+	end
+	local mover = detectMover(G.prevCells, cells)
+	G.ep = detectEp(G.prevCb, an.cb)
+	updateRights(an.cb)
+	G.prevCells, G.prevCb = cells, an.cb
+
+	local myTurn = not (mover ~= nil and mover == an.me)
+	if force then
+		myTurn = true
+	end
+
+	G.reqId = G.reqId + 1
+	local id = G.reqId
+	clearArrow()
+
+	if not myTurn then
+		setStatus("Opponent's turn...", theme.sub)
+		return
+	end
+
+	setStatus("Thinking...", theme.accent)
+	local fen = buildFEN(an.cb)
+	task.spawn(function()
+		local uci, evalText, source = computeBestMove(fen, S.strength, S.useOnline)
+		if id ~= G.reqId or not alive or not S.on then
+			return
+		end
+		if not uci then
+			setStatus("No move found: " .. tostring(evalText), theme.danger)
+			return
+		end
+		if not showMove(uci, an) then
+			setStatus("Found a move but could not draw it.", theme.danger)
+			return
+		end
+		if id ~= G.reqId then
+			clearArrow()
+			return
+		end
+		setStatus(string.format("Best: %s   %s   [%s]", uci, evalText, source), theme.success)
+	end)
+end
+
+local function setEngine(on)
+	S.on = on
+	engBtn.Text = on and "ON" or "OFF"
+	engBtn.BackgroundColor3 = on and theme.success or theme.surfaceLight
+	engBtn.TextColor3 = on and Color3.fromRGB(12, 16, 20) or theme.sub
+	G.reqId = G.reqId + 1
+	G.lastSig, G.handledSig, G.stable = nil, nil, 0
+	G.prevCells, G.prevCb, G.ep = nil, nil, nil
+	G.calOpened = false
+	if on then
+		setStatus("Starting...", theme.accent)
+	else
+		clearArrow()
+		setStatus("Engine is off.", theme.sub)
+	end
+end
+
+engBtn.MouseButton1Click:Connect(function()
+	setEngine(not S.on)
+end)
+
+analyzeBtn.MouseButton1Click:Connect(function()
+	if not S.on then
+		setEngine(true)
+	end
+	G.force = true
+	G.handledSig = nil
+	G.stable = 2
+end)
+
+task.spawn(function()
+	while alive do
+		if S.on then
+			local ok, err = pcall(tick)
+			if not ok then
+				setStatus("Error: " .. tostring(err), theme.danger)
+			end
+		end
+		task.wait(0.4)
+	end
+end)
+
+setStatus("Ready. Open the chess game, then turn the engine ON.", theme.sub)
